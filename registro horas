@@ -1,0 +1,324 @@
+<!DOCTYPE html>
+<html lang="es">
+<head>
+<meta charset="UTF-8">
+<meta name="viewport" content="width=device-width, initial-scale=1.0">
+<title>Registro de Horas y Cheques</title>
+<link rel="stylesheet" href="style.css">
+</head>
+<body>
+
+<h1>Registro de Horas y Cheques</h1>
+
+<div class="tabs">
+  <button class="tabbtn active" data-tab="registrosTab">Registros</button>
+  <button class="tabbtn" data-tab="calendarioTab">Calendario</button>
+  <button class="tabbtn" data-tab="chequesTab">Cheques</button>
+  <button class="tabbtn" data-tab="detalleTab">Detalle Día</button>
+</div>
+
+<div id="registrosTab" class="tabpane">
+  <label>Fecha:</label><input type="date" id="fecha">
+  <label>Horas trabajadas:</label><input type="number" step="0.01" id="horas">
+  <label>Hora entrada:</label><input type="time" id="entrada">
+  <label>Hora salida:</label><input type="time" id="salida">
+  <button id="btnAgregarRegistro">Agregar Registro</button>
+
+  <h3 id="totalAcumulado">Total acumulado: $0.00</h3>
+  <ul id="listaRegistros"></ul>
+</div>
+
+<div id="calendarioTab" class="tabpane" style="display:none;">
+  <button id="prevMes">&lt;</button>
+  <span id="mesAnio"></span>
+  <button id="nextMes">&gt;</button>
+  <div id="gridCalendario" class="grid"></div>
+</div>
+
+<div id="chequesTab" class="tabpane" style="display:none;">
+  <label>Cheque inicio:</label><input type="date" id="chequeInicio">
+  <label>Cheque fin:</label><input type="date" id="chequeFin">
+  <label>Recibido (opcional):</label><input type="number" step="0.01" id="chequeRecibido">
+  <button id="btnAgregarCheque">Agregar Cheque</button>
+  <ul id="listaCheques"></ul>
+  <div id="detalleCheque">Selecciona un cheque para ver detalles</div>
+</div>
+
+<div id="detalleTab" class="tabpane" style="display:none;">
+  <h3 id="detalleHeader">Detalles del día</h3>
+  <ul id="listaDetalles"></ul>
+</div>
+
+<script src="script.js"></script>
+</body>
+</html>
+
+const LS_KEYS = { REG: "registros", CHQ: "cheques", PPH: "pagoHora" };
+let registros = [], cheques = [], viewMonth = new Date(), diaSeleccionado = null;
+let pagoPorHora = parseFloat(localStorage.getItem(LS_KEYS.PPH)) || 18;
+
+// =================== UTIL ===================
+function yyyy_mm_dd(date){ return date.toISOString().split("T")[0]; }
+function parseYMD(s){ return new Date(s+"T00:00:00"); }
+function daysBetween(a,b){ return Math.round((b-a)/(1000*60*60*24)); }
+function saveRegistros(){ localStorage.setItem(LS_KEYS.REG, JSON.stringify(registros)); }
+function saveCheques(){ localStorage.setItem(LS_KEYS.CHQ, JSON.stringify(cheques)); }
+function savePPH(){ localStorage.setItem(LS_KEYS.PPH, pagoPorHora); }
+
+// =================== TABS ===================
+document.querySelectorAll(".tabbtn").forEach(btn=>{
+  btn.addEventListener("click", ()=> {
+    document.querySelectorAll(".tabbtn").forEach(b=>b.classList.remove("active"));
+    btn.classList.add("active");
+    showTab(btn.dataset.tab);
+  });
+});
+function showTab(tab){
+  document.querySelectorAll(".tabpane").forEach(t=>t.style.display="none");
+  document.getElementById(tab).style.display="block";
+  if(tab==="calendarioTab") mostrarCalendario();
+  if(tab==="chequesTab") mostrarCheques();
+  if(tab==="detalleTab" && diaSeleccionado) mostrarDetallesDia(diaSeleccionado);
+}
+
+// =================== REGISTROS ===================
+document.getElementById("btnAgregarRegistro").addEventListener("click", agregarRegistro);
+function agregarRegistro(){
+  const fecha=document.getElementById("fecha").value;
+  const horasInput=document.getElementById("horas").value;
+  const entrada=document.getElementById("entrada").value;
+  const salida=document.getElementById("salida").value;
+  if(!fecha){ alert("Selecciona la fecha"); return; }
+
+  let horas=parseFloat(horasInput);
+  if(isNaN(horas)){
+    if(entrada && salida){
+      const e=new Date(`1970-01-01T${entrada}:00`);
+      const s=new Date(`1970-01-01T${salida}:00`);
+      horas=(s-e)/(1000*60*60);
+      if(horas<0) horas+=24;
+    }else{ alert("Ingresa horas o entrada/salida"); return; }
+  }
+
+  const ganado=+(horas*pagoPorHora).toFixed(2);
+  registros.push({ fecha, horas:+horas.toFixed(2), ganado });
+  saveRegistros();
+  actualizarUI();
+}
+
+function actualizarUI(){
+  const total=document.getElementById("totalAcumulado");
+  const sum=registros.reduce((acc,r)=>acc+r.ganado,0);
+  total.textContent=`Total acumulado: $${sum.toFixed(2)}`;
+  mostrarRegistrosGuardados();
+  generarChequesAutomaticos();
+  mostrarCalendario();
+  mostrarCheques();
+}
+
+function mostrarRegistrosGuardados(){
+  const ul = document.getElementById("listaRegistros");
+  ul.innerHTML = "";
+  if(registros.length === 0){ ul.innerHTML = "<li>No hay registros guardados</li>"; return; }
+  registros.forEach(r=>{
+    const li = document.createElement("li");
+    li.textContent=`${r.fecha} → Horas: ${r.horas} • Ganado: $${r.ganado.toFixed(2)}`;
+    ul.appendChild(li);
+  });
+}
+
+function montoEsperadoDia(fecha){
+  if(cheques.length===0) return pagoPorHora*8;
+  const primer=cheques[0];
+  const ini=parseYMD(primer.inicio);
+  const fin=parseYMD(primer.fin);
+  const dias=daysBetween(ini,fin)+1;
+  return (primer.estimado||0)/dias || pagoPorHora*8;
+}
+
+// =================== CHEQUES AUTOMÁTICOS ===================
+function generarChequesAutomaticos(){
+  if(cheques.length===0) return;
+  const primer = cheques[0];
+  const ini = parseYMD(primer.inicio);
+  const fin = parseYMD(primer.fin);
+  const diasCheque = daysBetween(ini, fin)+1;
+
+  const hoy = new Date();
+  let inicioNext = new Date(ini);
+  let finNext = new Date(fin);
+
+  while(inicioNext <= hoy){
+    const sIni = yyyy_mm_dd(inicioNext);
+    const sFin = yyyy_mm_dd(finNext);
+    if(!cheques.some(c=>c.inicio===sIni && c.fin===sFin)){
+      const estimado = registros.filter(r=>r.fecha>=sIni && r.fecha<=sFin)
+                                .reduce((acc,r)=>acc+r.ganado,0);
+      cheques.push({ inicio:sIni, fin:sFin, estimado:+estimado.toFixed(2), recibido:0 });
+    }
+    inicioNext = new Date(finNext.getTime() + 24*60*60*1000);
+    finNext = new Date(inicioNext.getTime() + (diasCheque-1)*24*60*60*1000);
+  }
+  saveCheques();
+}
+
+// =================== CALENDARIO ===================
+function mostrarCalendario(){
+  const grid = document.getElementById("gridCalendario");
+  const mesSpan = document.getElementById("mesAnio");
+  grid.innerHTML="";
+  const y=viewMonth.getFullYear(), m=viewMonth.getMonth();
+  mesSpan.textContent=`${y}-${m+1}`;
+
+  const firstDay=new Date(y,m,1).getDay();
+  const daysInMonth=new Date(y,m+1,0).getDate();
+
+  for(let i=0;i<firstDay;i++){ 
+    const div=document.createElement("div"); 
+    div.classList.add("dia-vacio"); 
+    grid.appendChild(div); 
+  }
+
+  for(let d=1; d<=daysInMonth; d++){
+    const fechaStr=`${y}-${String(m+1).padStart(2,"0")}-${String(d).padStart(2,"0")}`;
+    const div=document.createElement("div"); 
+    div.classList.add("dia"); 
+    div.textContent=d;
+
+    const regsDia=registros.filter(r=>r.fecha===fechaStr);
+    let totalDia = regsDia.reduce((acc,r)=>acc+r.ganado,0);
+    let esperado = montoEsperadoDia(fechaStr);
+    let diff = +(totalDia - esperado).toFixed(2);
+
+    if(regsDia.length===0){ 
+      div.dataset.estado="vacio"; 
+      div.style.background="#222"; 
+      div.title="No hay registros"; 
+    } else if(diff>0.01){
+      div.dataset.estado="extra";
+      div.style.background="#0a0"; 
+      div.title=`Ganado: $${totalDia.toFixed(2)}\nEsperado: $${esperado.toFixed(2)}\nExtra: $${diff.toFixed(2)}`;
+    } else if(diff<-0.01){
+      div.dataset.estado="faltante";
+      div.style.background="#a00"; 
+      div.title=`Ganado: $${totalDia.toFixed(2)}\nEsperado: $${esperado.toFixed(2)}\nFalta: $${Math.abs(diff).toFixed(2)}`;
+    } else {
+      div.dataset.estado="exacto";
+      div.style.background="#0af"; 
+      div.title=`Ganado: $${totalDia.toFixed(2)}\nEsperado: $${esperado.toFixed(2)}\nExacto`;
+    }
+
+    // ✅ Al hacer clic, ir a detalle del día
+    div.addEventListener("click", ()=>{
+      diaSeleccionado = fechaStr;
+      showTab("detalleTab");           
+      mostrarDetallesDia(fechaStr);    
+    });
+
+    grid.appendChild(div);
+  }
+}
+function changeMonth(delta){ viewMonth.setMonth(viewMonth.getMonth()+delta); mostrarCalendario(); }
+document.getElementById("prevMes").addEventListener("click", ()=>changeMonth(-1));
+document.getElementById("nextMes").addEventListener("click", ()=>changeMonth(1));
+
+function mostrarDetallesDia(fecha){
+  const lista=document.getElementById("listaDetalles");
+  const header=document.getElementById("detalleHeader");
+  header.textContent=`Detalles del ${fecha}`;
+  lista.innerHTML="";
+  const regsDia=registros.filter(r=>r.fecha===fecha);
+  if(regsDia.length===0){ lista.innerHTML="<li>No hay registros</li>"; return; }
+  regsDia.forEach(r=>{
+    const li=document.createElement("li");
+    li.textContent=`Horas: ${r.horas} • Ganado: $${r.ganado.toFixed(2)}`;
+    lista.appendChild(li);
+  });
+}
+
+// =================== CHEQUES LISTA ===================
+function mostrarCheques(){
+  const ul = document.getElementById("listaCheques");
+  const divDetalle = document.getElementById("detalleCheque");
+  ul.innerHTML = "";
+  divDetalle.innerHTML = "Selecciona un cheque para ver detalles.";
+  if(cheques.length === 0){ ul.innerHTML = "<li>Sin cheques guardados</li>"; return; }
+
+  const chequesUnicos = [], seen = new Set();
+  cheques.forEach(c=>{ const key=`${c.inicio}_${c.fin}`; if(!seen.has(key)){ chequesUnicos.push(c); seen.add(key); } });
+  chequesUnicos.sort((a,b)=> parseYMD(a.inicio) - parseYMD(b.inicio));
+
+  chequesUnicos.forEach(c=>{
+    const totalGanado = registros.filter(r=>r.fecha>=c.inicio && r.fecha<=c.fin)
+                                 .reduce((acc,r)=>acc+r.ganado,0);
+    const recibido = (c.recibido && c.recibido>0)?c.recibido:totalGanado;
+    const diff = +(recibido - totalGanado).toFixed(2);
+    const estado = diff>0.01?`💰 Extra $${diff}`: diff<-0.01?`❌ Falta $${Math.abs(diff)}`:"✅ Exacto";
+
+    const li = document.createElement("li");
+    li.textContent=`${c.inicio} → ${c.fin} • Recibido: $${recibido.toFixed(2)} • ${estado}`;
+    li.classList.add(diff>0.01?"extra":diff<-0.01?"faltante":"normal");
+    li.addEventListener("click", ()=>{
+      divDetalle.innerHTML=`<strong>Cheque ${c.inicio} → ${c.fin}</strong><br>
+                             Estimado: $${totalGanado.toFixed(2)}<br>
+                             Recibido: $${recibido.toFixed(2)}<br>
+                             Diferencia: $${diff.toFixed(2)}`;
+    });
+    ul.appendChild(li);
+  });
+}
+
+// =================== INICIAL ===================
+window.addEventListener("DOMContentLoaded", ()=>{
+  registros = JSON.parse(localStorage.getItem(LS_KEYS.REG)||"[]");
+  cheques = JSON.parse(localStorage.getItem(LS_KEYS.CHQ)||"[]");
+  pagoPorHora = parseFloat(localStorage.getItem(LS_KEYS.PPH)) || 18;
+  generarChequesAutomaticos();
+  actualizarUI();
+});
+
+body { font-family: Arial,sans-serif; background:#000; color:#fff; margin:0; padding:20px; }
+h1 { text-align:center; }
+.tabs { display:flex; justify-content:center; margin-bottom:10px; flex-wrap: wrap; }
+.tabbtn { padding:10px 20px; margin:0 5px 5px 5px; cursor:pointer; background:#222; color:#fff; border:none; border-radius:5px; }
+.tabbtn.active { background:#0af; }
+.tabpane { padding:10px; }
+
+input, button { display:block; margin:5px 0; padding:5px; width:100%; max-width:300px; }
+
+ul { list-style:none; padding:0; margin:0; max-height:300px; overflow-y:auto; border:1px solid #555; }
+ul li { padding:8px 12px; border-bottom:1px solid #333; cursor:pointer; }
+ul li:hover { background:#222; }
+
+ul#listaCheques li.faltante { background:#800; }
+ul#listaCheques li.extra { background:#080; }
+ul#listaCheques li.normal { background:#088; }
+
+.grid {
+    display: grid;
+    grid-template-columns: repeat(7, 40px);
+    grid-auto-rows: 40px;
+    grid-gap: 4px;
+    justify-content: center;
+    margin-top: 10px;
+}
+
+.grid .dia, .grid .dia-vacio {
+    display: flex;
+    align-items: center;
+    justify-content: center;
+    border-radius: 5px;
+    font-weight: bold;
+    cursor: pointer;
+    transition: transform 0.2s;
+}
+
+.grid .dia:hover {
+    transform: scale(1.1);
+    box-shadow: 0 0 8px #0af;
+}
+
+.grid .dia-vacio { background:#111; }
+.grid .dia[data-estado="faltante"] { background:#a00; }
+.grid .dia[data-estado="extra"] { background:#0a0; }
+.grid .dia[data-estado="exacto"] { background:#0af; }
